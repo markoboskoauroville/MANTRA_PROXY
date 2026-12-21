@@ -108,7 +108,7 @@ def make(src, root, clips):
     else:
         fw, _, enc, pix = FORMATS[FORMAT]; w = min(fw, i["w"]); rg = "pc" if i["range"] == "pc" and FORMAT != "prores" else "tv"; ir = "pc" if i["range"] == "pc" else "tv"
         cmd = [FF, "-v", "error", "-y", "-progress", "pipe:1", "-nostats"]
-        if i["pix"] in ("yuv420p", "yuvj420p"): cmd += ["-hwaccel", "videotoolbox"]
+        # decoding stays in software: the video chip dropped frames twice on two long 4K clips, and it is not faster
         cmd += ["-i", src, "-map", "0:v:0", "-map", "0:a?", "-vf", "scale=%d:-2:flags=bilinear:in_range=%s:out_range=%s,format=%s" % (w, ir, rg, pix),
                 "-fps_mode", "passthrough", *enc, "-color_range", rg]
         for f, k in (("-colorspace", "space"), ("-color_trc", "trc"), ("-color_primaries", "prim")):
@@ -116,21 +116,16 @@ def make(src, root, clips):
         cmd += ["-c:a", "copy" if all(a.startswith("pcm") for a in i["audio"]) else "pcm_s16le"]
         if tc: cmd += ["-timecode", tc]
         cmd += ["-write_tmcd", "on", part]
-    soft = [x for x in cmd if x not in ("-hwaccel", "videotoolbox")]
-    for n_try, c in enumerate([cmd] + ([soft] if soft != cmd else [])):     # the video chip can drop a long clip: then once more in software
-        say(key, state="making", percent=0, proxy=out, **({"note": "again, software decoding"} if n_try else {})); t0 = time.time()
-        p = subprocess.Popen(c, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True); PROCS.append(p); last = 0; tail = []
-        th = Thread(target=lambda e=p.stderr, t=tail: [(t.append(l), t.pop(0) if len(t) > 40 else 0) for l in e]); th.start()
-        for line in p.stdout:
-            m = re.match(r"frame=\s*(\d+)", line)
-            if m:
-                n = int(m[1]); el = time.time() - t0
-                if APP and time.time() - last < .4: continue
-                last = time.time(); say(key, fps=round(n / max(el, .1)), percent=round(100 * n / max(1, i["frames"]), 1), left_s=round(el / max(n, 1) * (i["frames"] - n)))
-        p.wait(); th.join(); err = "".join(tail)
-        if not p.returncode and good(part, i, tc): break
-        if p.returncode in (255, -15, -9): break            # stopped by hand
-        print(json.dumps({"path": key, "retry": err.strip()[-200:]}) if APP else "retry " + key + " " + err.strip()[-200:], flush=True)
+    say(key, state="making", percent=0, proxy=out); t0 = time.time()
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True); PROCS.append(p); last = 0; tail = []
+    th = Thread(target=lambda: [(tail.append(l), tail.pop(0) if len(tail) > 40 else 0) for l in p.stderr]); th.start()
+    for line in p.stdout:
+        m = re.match(r"frame=\s*(\d+)", line)
+        if m:
+            n = int(m[1]); el = time.time() - t0
+            if APP and time.time() - last < .4: continue
+            last = time.time(); say(key, fps=round(n / max(el, .1)), percent=round(100 * n / max(1, i["frames"]), 1), left_s=round(el / max(n, 1) * (i["frames"] - n)))
+    p.wait(); th.join(); err = "".join(tail)
     if p.returncode or not good(part, i, tc):
         say(key, state="failed", why=(err.strip()[-300:] or "frames, rate or timecode do not match: %s" % probe(part))); return None
     os.replace(part, out); json.dump({"source": src, "size": os.path.getsize(src), "tc": tc, "frames": i["frames"], "fps": i["fps"], "format": FORMAT}, open(out + ".json", "w"))
