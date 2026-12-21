@@ -14,7 +14,7 @@ Files: <target folder>/<folder>/<clip>.mov (target: MANTRA_PROXY_TARGET, else Pr
 """
 import argparse, fcntl, glob, json, os, re, signal, subprocess, sys, time, shutil, hashlib
 from concurrent.futures import ThreadPoolExecutor
-from threading import Lock
+from threading import Lock, Thread
 
 VIDEO = (".mp4", ".mov", ".mxf", ".m4v", ".mts", ".avi", ".mkv")
 STATE = os.path.expanduser("~/Library/Application Support/MantraProxy"); os.makedirs(STATE, exist_ok=True)
@@ -116,15 +116,21 @@ def make(src, root, clips):
         cmd += ["-c:a", "copy" if all(a.startswith("pcm") for a in i["audio"]) else "pcm_s16le"]
         if tc: cmd += ["-timecode", tc]
         cmd += ["-write_tmcd", "on", part]
-    say(key, state="making", percent=0, proxy=out); t0 = time.time()
-    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True); PROCS.append(p); last = 0
-    for line in p.stdout:
-        m = re.match(r"frame=\s*(\d+)", line)
-        if m:
-            n = int(m[1]); el = time.time() - t0
-            if APP and time.time() - last < .4: continue
-            last = time.time(); say(key, fps=round(n / max(el, .1)), percent=round(100 * n / max(1, i["frames"]), 1), left_s=round(el / max(n, 1) * (i["frames"] - n)))
-    err = p.stderr.read(); p.wait()
+    soft = [x for x in cmd if x not in ("-hwaccel", "videotoolbox")]
+    for n_try, c in enumerate([cmd] + ([soft] if soft != cmd else [])):     # the video chip can drop a long clip: then once more in software
+        say(key, state="making", percent=0, proxy=out, **({"note": "again, software decoding"} if n_try else {})); t0 = time.time()
+        p = subprocess.Popen(c, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True); PROCS.append(p); last = 0; tail = []
+        th = Thread(target=lambda e=p.stderr, t=tail: [(t.append(l), t.pop(0) if len(t) > 40 else 0) for l in e]); th.start()
+        for line in p.stdout:
+            m = re.match(r"frame=\s*(\d+)", line)
+            if m:
+                n = int(m[1]); el = time.time() - t0
+                if APP and time.time() - last < .4: continue
+                last = time.time(); say(key, fps=round(n / max(el, .1)), percent=round(100 * n / max(1, i["frames"]), 1), left_s=round(el / max(n, 1) * (i["frames"] - n)))
+        p.wait(); th.join(); err = "".join(tail)
+        if not p.returncode and good(part, i, tc): break
+        if p.returncode in (255, -15, -9): break            # stopped by hand
+        print(json.dumps({"path": key, "retry": err.strip()[-200:]}) if APP else "retry " + key + " " + err.strip()[-200:], flush=True)
     if p.returncode or not good(part, i, tc):
         say(key, state="failed", why=(err.strip()[-300:] or "frames, rate or timecode do not match: %s" % probe(part))); return None
     os.replace(part, out); json.dump({"source": src, "size": os.path.getsize(src), "tc": tc, "frames": i["frames"], "fps": i["fps"], "format": FORMAT}, open(out + ".json", "w"))
