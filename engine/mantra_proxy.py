@@ -10,7 +10,7 @@ For the window (app/), one process per clip, JSON lines on stdout:
 
 1920 wide, H.264 8-bit 4:2:0, short GOP and no B-frames (easy to scrub), the source's own frame rate, frame count, sound and colour range.
 The start timecode comes from the clip in the open Resolve project (a clip shifted there for sync keeps its shift), else from the file.
-Files: <proxy drive>/ProxyMedia/<folder>/<clip>.mov. A proxy is written as .part, checked against the source, and only then gets its name.
+Files: <target folder>/<folder>/<clip>.mov (target: MANTRA_PROXY_TARGET, else ProxyMedia on the proxy drive). A proxy is written as .part, checked against the source, and only then gets its name.
 """
 import argparse, fcntl, glob, json, os, re, signal, subprocess, sys, time, shutil, hashlib
 from concurrent.futures import ThreadPoolExecutor
@@ -72,17 +72,25 @@ def project_clips():
     return r.get("clips") or []
 
 def drive():
-    """the drive that holds a ProxyMedia folder (or MANTRA_PROXY_DRIVE)"""
-    for d in [os.environ.get("MANTRA_PROXY_DRIVE", "")] + sorted(map(os.path.dirname, glob.glob("/Volumes/*/ProxyMedia"))):
-        if d and os.path.isdir(d): return d
-    return None
+    """the folder the proxies go to: the chosen one (MANTRA_PROXY_TARGET), else the ProxyMedia folder of a connected drive"""
+    t = os.environ.get("MANTRA_PROXY_TARGET", "")
+    if t: return t if os.path.isdir(t) else None
+    return next(iter(sorted(glob.glob("/Volumes/*/ProxyMedia"))), None)
 
 def target(src, root):
-    folder = os.path.basename(os.path.dirname(src)); stem = os.path.splitext(os.path.basename(src))[0]
-    p = os.path.join(root, "ProxyMedia", folder, stem + ".mov"); side = p + ".json"
-    if os.path.exists(side) and json.load(open(side)).get("source") != src and os.path.exists(json.load(open(side))["source"]):
-        p = os.path.join(root, "ProxyMedia", folder + "_" + hashlib.md5(os.path.dirname(src).encode()).hexdigest()[:4], stem + ".mov")
-    return p
+    """<target>/<folder>/<clip>.mov, never inside the folder of the original and never over a file this program did not make"""
+    d = os.path.dirname(src); folder = os.path.basename(d) or "clips"; stem = os.path.splitext(os.path.basename(src))[0]
+    h = hashlib.md5(d.encode()).hexdigest()[:4]
+    for name in [folder, folder + "_proxy", folder + "_" + h] + ["%s_%s_%d" % (folder, h, n) for n in range(2, 50)]:
+        p = os.path.join(root, name, stem + ".mov"); side = p + ".json"
+        if os.path.isdir(os.path.dirname(p)) and os.path.samefile(os.path.dirname(p), d): continue
+        if os.path.exists(side):
+            try: owner = json.load(open(side)).get("source")
+            except Exception: owner = None
+            if owner != src and (owner is None or os.path.exists(owner)): continue
+        elif os.path.exists(p): continue
+        return p
+    raise SystemExit("no free name for the proxy of " + src)
 
 def good(p, i, tc):
     q = probe(p) if os.path.exists(p) else None
@@ -130,13 +138,14 @@ def link(pairs):
     return out
 
 def videos(paths):
+    ours = lambda f: f.endswith(".part.mov") or os.path.exists(f + ".json")      # a proxy is never a source
     files = []
     for p in map(os.path.abspath, paths):
         if os.path.isdir(p):
             for d, ds, fs in os.walk(p):
                 ds[:] = sorted(x for x in ds if x.lower() not in ("proxy", "proxymedia") and not x.startswith("."))
-                files += [os.path.join(d, f) for f in sorted(fs) if f.lower().endswith(VIDEO) and not f.startswith(".")]
-        elif p.lower().endswith(VIDEO) and os.path.exists(p): files.append(p)
+                files += [os.path.join(d, f) for f in sorted(fs) if f.lower().endswith(VIDEO) and not f.startswith(".") and not ours(os.path.join(d, f))]
+        elif p.lower().endswith(VIDEO) and os.path.exists(p) and not ours(p): files.append(p)
     return files
 
 def batch():
@@ -228,7 +237,7 @@ def main():
     root = drive()
     if a.scan: return scan(a.paths, root)
     if a.stop: return stop(a.paths[0])
-    if not root: sys.exit("The proxy drive is not connected (no drive with a ProxyMedia folder).")
+    if not root: sys.exit("The proxy drive is not connected (or the target folder is missing).")
     if a.one: sys.exit(one(os.path.abspath(a.paths[0]), root))
     if a.delete: return delete(a.paths, root)
     if a.extract: return extract(a.paths, root, a.extract)

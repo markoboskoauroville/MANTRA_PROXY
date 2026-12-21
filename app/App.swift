@@ -2,7 +2,7 @@
 import AppKit
 import SwiftUI
 
-let VERSION = 1
+let VERSION = 2
 let APP_NAME = "Mantra Proxy"
 
 struct Clip: Identifiable {
@@ -35,7 +35,8 @@ final class Model: ObservableObject {
     @Published var selected = Set<String>()
     @Published var closed = Set<String>()
     @Published var format: String { didSet { UserDefaults.standard.set(format, forKey: "format") } }
-    @Published var drive = ""
+    @Published var target: String { didSet { UserDefaults.standard.set(target, forKey: "target") } }   // "" = ProxyMedia on the proxy drive
+    @Published var drive = ""          // the folder in use, empty when it is not there
     @Published var free = 0.0
     @Published var live: [String: Clip] = [:]          // what this window knows better than the last scan
     @Published var queue: [String] = []
@@ -49,6 +50,7 @@ final class Model: ObservableObject {
     init() {
         let d = UserDefaults.standard
         format = d.string(forKey: "format") ?? "h264"
+        target = d.string(forKey: "target") ?? ""
         folders = (d.stringArray(forKey: "folders") ?? []).map { Folder(path: $0) }
     }
 
@@ -62,6 +64,7 @@ final class Model: ObservableObject {
         let h = NSHomeDirectory()
         e["PATH"] = "\(h)/bin:\(h)/.local/bin:/opt/homebrew/bin:/usr/local/bin:\(h)/.pyenv/shims:/usr/bin:/bin:/usr/sbin:/sbin"
         e["PYTHONUNBUFFERED"] = "1"
+        if !target.isEmpty { e["MANTRA_PROXY_TARGET"] = target }
         p.environment = e
         return p
     }
@@ -263,6 +266,22 @@ final class Model: ObservableObject {
         o.canChooseDirectories = true; o.canChooseFiles = true; o.allowsMultipleSelection = true; o.prompt = "Add"
         if o.runModal() == .OK { add(o.urls) }
     }
+    func chooseTarget() {
+        let o = NSOpenPanel()
+        o.canChooseDirectories = true; o.canChooseFiles = false; o.canCreateDirectories = true; o.prompt = "Save Proxies Here"
+        let now = drive.isEmpty ? target : drive
+        if !now.isEmpty { o.directoryURL = URL(fileURLWithPath: now) }
+        guard o.runModal() == .OK, let u = o.url else { return }
+        target = u.standardizedFileURL.path
+        live = live.filter { running[$0.key] != nil }
+        note = ""
+        scan()
+    }
+    var targetShown: String { target.isEmpty ? (drive.isEmpty ? "Not connected" : drive) : target }
+    var volume: String {
+        let c = drive.split(separator: "/")
+        return c.count > 1 && c[0] == "Volumes" ? String(c[1]) : "Mac"
+    }
     var picked: [Folder] { folders.filter { selected.contains($0.path) } }
     func remove() {
         for f in picked { stop(f) }
@@ -371,6 +390,7 @@ struct ContentView: View {
     }
 
     var formats: some View {
+        VStack(alignment: .leading, spacing: 12) {
         HStack(alignment: .top, spacing: 9) {
             Text("Create proxies in").frame(width: 180, alignment: .trailing)
             VStack(alignment: .leading, spacing: 5) {
@@ -387,6 +407,13 @@ struct ContentView: View {
                 }
             }
             Spacer()
+        }
+        HStack(spacing: 9) {
+            Text("Save proxies in").frame(width: 180, alignment: .trailing)
+            Text(m.targetShown).lineLimit(1).truncationMode(.middle).foregroundColor(.white).help(m.targetShown)
+            Spacer()
+            Button("Choose") { m.chooseTarget() }.buttonStyle(Pill()).frame(width: 90).help("The folder the proxies are saved in")
+        }.padding(.trailing, 16)
         }
         .font(.system(size: 12)).foregroundColor(TXT).padding(.vertical, 14)
     }
@@ -421,8 +448,8 @@ struct ContentView: View {
     }
     var foot: String {
         if m.rates.isEmpty { return "" }
-        if m.drive.isEmpty { return "Proxy drive not connected" }
-        return String(format: "%.2f GB Required, %.0f GB free on %@", m.required, m.free / 1e9, (m.drive as NSString).lastPathComponent)
+        if m.drive.isEmpty { return "The target folder is not connected" }
+        return String(format: "%.2f GB Required, %.0f GB free on %@", m.required, m.free / 1e9, m.volume)
     }
 
     func row(_ f: Folder) -> some View {
@@ -513,7 +540,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationShouldTerminate(_ s: NSApplication) -> NSApplication.TerminateReply {
         let m = Model.shared
-        if m.running.isEmpty { return .terminateNow }
+        if m.running.isEmpty && m.queue.isEmpty { return .terminateNow }
         let a = NSAlert()
         a.messageText = "Proxies are being made"
         a.informativeText = "Quitting stops them. The clip in progress starts again from the beginning next time."
