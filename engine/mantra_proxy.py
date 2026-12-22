@@ -29,7 +29,7 @@ FORMATS = {
  "h265": (1920, 12e6, ["-c:v", "hevc_videotoolbox", "-profile:v", "main10", "-b:v", "10M", "-maxrate", "16M", "-bufsize", "16M", "-g", "5", "-bf", "0", "-tag:v", "hvc1"], "p010le"),
  "prores": (1920, 125e6, ["-c:v", "prores_videotoolbox", "-profile:v", "standard"], "p210le"),
 }
-FORMAT = "h264"; APP = False; PROCS = []
+FORMAT = "h264"; TC = None; APP = False; PROCS = []
 
 def say(key, **kw):
     if APP: ST.setdefault(key, {}).update(kw); print(json.dumps(dict(kw, path=key)), flush=True); return
@@ -55,7 +55,13 @@ def probe(path):
 def resolve(code):
     """run code inside the open Resolve; None when Resolve is not there"""
     try:
-        p = subprocess.run([RR, "--who", "mantra-proxy", "-c", code], capture_output=True, text=True, timeout=120)
+        go = lambda: subprocess.run([RR, "--who", "mantra-proxy", "--wait", "60", "-c", code], capture_output=True, text=True, timeout=180)
+        p = go()
+        if p.returncode == 4 and subprocess.run(["pgrep", "-x", "Resolve"], capture_output=True).returncode == 0:      # Resolve is open, its router is not
+            subprocess.run(["open", "-g", "-a", "DaVinci Resolve Assistant (Mantra)"], capture_output=True)
+            for _ in range(10):
+                time.sleep(2); p = go()
+                if p.returncode != 4: break
         i = p.stdout.find("{"); return json.loads(p.stdout[i:]) if p.returncode == 0 and i >= 0 else None
     except Exception: return None
 
@@ -100,7 +106,11 @@ def make(src, root, clips):
     key = src; i = probe(src)
     if not i: say(key, state="skipped", why="no picture"); return None
     mine = sorted([c for c in clips if c[1] == src], key=lambda c: -int(c[3] or 0))
-    tc = (mine[0][2] if mine else None) or i["tc"]; out = target(src, root); os.makedirs(os.path.dirname(out), exist_ok=True)
+    out = target(src, root); os.makedirs(os.path.dirname(out), exist_ok=True)
+    try: noted = json.load(open(out + ".json")).get("tc")
+    except Exception: noted = None
+    # the clip in the open project, else what the Resolve script said, else what the proxy has already (another project may be open), else the file
+    tc = (mine[0][2] if mine else None) or TC or noted or i["tc"]
     if good(out, i, tc): say(key, state="ready", percent=100, proxy=out); return out
     part = out + ".part.mov"; q = probe(out) if os.path.exists(out) else None
     if q and q["frames"] == i["frames"] and q["fps"] == i["fps"]:      # only the timecode differs: rewrite the label, no new encode
@@ -190,8 +200,11 @@ def one(src, root):
         mine = True; say(src, state="checking"); i = probe(src)
         if i and not os.path.exists(out) and shutil.disk_usage(root).free < i["dur"] * (FORMATS[FORMAT][1] + 1.6e6) / 8 * 1.1:
             say(src, state="failed", why="not enough room on " + root); return 1
-        o = make(src, root, project_clips())
-        if o: l = link({src: o}) if resolve("result=1") else []; say(src, state="ready", percent=100, linked=bool(l) and all(x[2] for x in l))
+        clips = project_clips(); o = make(src, root, clips)
+        if o:
+            l = link({src: o}) if any(c[1] == src for c in project_clips()) else []; done = bool(l) and all(x[2] for x in l); more = {}
+            if not done: more["attach"] = os.path.basename(src) + (": the proxy is made, but Resolve did not attach it" if l else ": the proxy is made; to attach it, open its project and press Play")
+            say(src, state="ready", percent=100, linked=done, **more)
         return 0 if o else 1
     finally:
         for p in PROCS:
@@ -228,12 +241,13 @@ def stop(src):
         if "ffmpeg" in cmd.split(" ")[0] and " -i " + src + " " in cmd and ".part.mov" in cmd: os.kill(int(pid), signal.SIGTERM)
 
 def main():
-    global FORMAT
+    global FORMAT, TC
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("paths", nargs="*"); ap.add_argument("--no-link", action="store_true"); ap.add_argument("--link-only", action="store_true")
     ap.add_argument("--jobs", type=int, default=2); ap.add_argument("--status", action="store_true"); 
     for o in ("--scan", "--one", "--stop", "--delete"): ap.add_argument(o, action="store_true")
-    ap.add_argument("--extract", metavar="DEST"); ap.add_argument("--format", choices=FORMATS, default="h264"); a = ap.parse_args(); FORMAT = a.format
+    ap.add_argument("--extract", metavar="DEST"); ap.add_argument("--format", choices=FORMATS, default="h264"); ap.add_argument("--tc", help="start timecode, with --one")
+    a = ap.parse_args(); FORMAT = a.format; TC = a.tc
     if a.status: print(open(STATUS).read() if os.path.exists(STATUS) else "nothing yet"); return
     root = drive()
     if a.scan: return scan(a.paths, root)

@@ -2,7 +2,7 @@
 import AppKit
 import SwiftUI
 
-let VERSION = 4
+let VERSION = 5
 let APP_NAME = "Mantra Proxy"
 
 struct Clip: Identifiable {
@@ -10,7 +10,7 @@ struct Clip: Identifiable {
     let path: String
     var state = "waiting"          // waiting copying queued checking making ready failed stopped
     var dur = 0.0, percent = 0.0, left = 0.0, fps = 0.0
-    var why = "", batch = false
+    var why = "", batch = false, proxy = ""
     var name: String { (path as NSString).lastPathComponent }
     var busy: Bool { state == "making" || state == "checking" }
 }
@@ -18,6 +18,7 @@ struct Clip: Identifiable {
 struct Folder: Identifiable {
     var id: String { path }
     let path: String
+    var only: [String]?            // single videos chosen from this folder; nil = the whole folder
     var exists = true, scanned = false
     var clips: [Clip] = []
     var name: String { (path as NSString).lastPathComponent }
@@ -44,6 +45,7 @@ final class Model: ObservableObject {
     var rates: [String: Double] = [:]
     var running: [String: Process] = [:]
     var armed = Set<String>()
+    var tcs: [String: String] = [:]                    // start timecodes given by the Resolve script
     var scanning = false, again = false
     var awake: NSObjectProtocol?
 
@@ -51,7 +53,8 @@ final class Model: ObservableObject {
         let d = UserDefaults.standard
         format = d.string(forKey: "format") ?? "h264"
         target = d.string(forKey: "target") ?? ""
-        folders = (d.stringArray(forKey: "folders") ?? []).map { Folder(path: $0) }
+        let only = d.dictionary(forKey: "only") as? [String: [String]] ?? [:]
+        folders = (d.stringArray(forKey: "folders") ?? []).map { Folder(path: $0, only: only[$0]) }
     }
 
     // MARK: engine
@@ -104,7 +107,7 @@ final class Model: ObservableObject {
         if scanning { again = true; return }
         scanning = true
         var got: [String: Any]?
-        let p = run(["--scan"] + folders.map(\.path), line: { got = Model.json($0) ?? got }, end: { [self] _ in
+        let p = run(["--scan"] + folders.flatMap { $0.only ?? [$0.path] }, line: { got = Model.json($0) ?? got }, end: { [self] _ in
             scanning = false
             if let g = got { take(g) }
             if again { again = false; scan() }
@@ -116,13 +119,16 @@ final class Model: ObservableObject {
         drive = g["drive"] as? String ?? ""
         free = Model.num(g["free"])
         rates = (g["rates"] as? [String: Any] ?? [:]).mapValues { Model.num($0) }
-        for f in g["folders"] as? [[String: Any]] ?? [] {
-            guard let path = f["folder"] as? String, let i = folders.firstIndex(where: { $0.path == path }) else { continue }
-            folders[i].exists = f["exists"] as? Bool ?? true
+        var got: [String: [String: Any]] = [:]
+        for f in g["folders"] as? [[String: Any]] ?? [] { if let p = f["folder"] as? String { got[p] = f } }
+        for i in folders.indices {
+            let parts = (folders[i].only ?? [folders[i].path]).compactMap { got[$0] }
+            if parts.isEmpty { continue }                       // added after this scan began
+            folders[i].exists = parts.contains { $0["exists"] as? Bool ?? true }
             folders[i].scanned = true
-            folders[i].clips = (f["clips"] as? [[String: Any]] ?? []).map { c in
+            folders[i].clips = parts.flatMap { $0["clips"] as? [[String: Any]] ?? [] }.map { c in
                 Clip(path: c["path"] as? String ?? "", state: c["state"] as? String ?? "waiting", dur: Model.num(c["dur"]),
-                     percent: Model.num(c["percent"]), left: Model.num(c["left_s"]), batch: c["batch"] as? Bool ?? false)
+                     percent: Model.num(c["percent"]), left: Model.num(c["left_s"]), batch: c["batch"] as? Bool ?? false, proxy: c["proxy"] as? String ?? "")
             }
         }
         for f in folders where armed.contains(f.path) {     // a watch folder: new files join by themselves
@@ -182,7 +188,9 @@ final class Model: ObservableObject {
         let now = set.filter(\.busy)
         guard !now.isEmpty else {
             if !queue.isEmpty { return ("Waiting", 0, 0, 0) }
-            return ("Idle", 0, 0, 0)
+            let c = all, done = c.filter { $0.state == "ready" }.count
+            if !c.isEmpty && done == c.count { return ("All \(done) proxies are completed", 1, 0, 0) }
+            return (c.isEmpty ? "Idle" : "Idle, \(done) of \(c.count) proxies are completed", 0, 0, 0)
         }
         let total = max(set.reduce(0) { $0 + $1.dur }, 0.001)
         let done = set.reduce(0) { $0 + ($1.state == "ready" ? $1.dur : $1.dur * $1.percent / 100) }
@@ -205,6 +213,19 @@ final class Model: ObservableObject {
         pump()
     }
     func play(_ c: Clip) { note = ""; enqueue(c.path); pump() }
+    /// folders of the list whole, single videos alone
+    func play(paths: [String]) {
+        note = ""
+        for p in paths {
+            if let f = folders.first(where: { $0.path == p && $0.only == nil }) { play(f) } else { enqueue(p) }
+        }
+        pump()
+    }
+    func play(path: String) -> Bool {
+        if let f = folders.first(where: { $0.path == path }) { play(f); return true }
+        guard let c = all.first(where: { $0.path == path }), !c.batch, c.state != "copying" else { return false }
+        play(c); return true
+    }
 
     func stop(_ c: Clip) {
         queue.removeAll { $0 == c.path }
@@ -232,7 +253,7 @@ final class Model: ObservableObject {
 
     func start(_ path: String) {
         live[path] = Clip(path: path, state: "checking")
-        let p = run(["--one", path, "--format", format], line: { [self] s in
+        let p = run(["--one", path, "--format", format] + (tcs[path].map { ["--tc", $0] } ?? []), line: { [self] s in
             guard live[path]?.state != "stopped" else { return }
             guard let j = Model.json(s) else { if !s.isEmpty { live[path]?.why = s }; return }
             if let v = j["state"] as? String { live[path]?.state = v }
@@ -240,6 +261,7 @@ final class Model: ObservableObject {
             if j["fps"] != nil { live[path]?.fps = Model.num(j["fps"]) }
             if j["left_s"] != nil { live[path]?.left = Model.num(j["left_s"]) }
             if let w = j["why"] as? String { live[path]?.why = w }
+            if let w = j["attach"] as? String { note = w }
         }, end: { [self] code in
             running[path] = nil
             if live[path]?.state == "ready" { live[path] = nil; markReady(path) }
@@ -255,11 +277,37 @@ final class Model: ObservableObject {
     }
 
     // MARK: folders
-    func save() { UserDefaults.standard.set(folders.map(\.path), forKey: "folders") }
-    func add(_ urls: [URL]) {
-        let p = urls.filter(\.isFileURL).map { $0.standardizedFileURL.path }
-        for x in p where !folders.contains(where: { $0.path == x }) { folders.append(Folder(path: x)) }
-        if !p.isEmpty { selected = Set(p); save(); scan() }
+    static let video = ["mp4", "mov", "mxf", "m4v", "mts", "avi", "mkv"]
+    func save() {
+        UserDefaults.standard.set(folders.map(\.path), forKey: "folders")
+        UserDefaults.standard.set(Dictionary(uniqueKeysWithValues: folders.compactMap { f in f.only.map { (f.path, $0) } }), forKey: "only")
+    }
+    func add(_ urls: [URL]) { add(urls.filter(\.isFileURL).map { $0.standardizedFileURL.path }) }
+    /// a folder joins whole; a single video joins under its own folder and brings only itself. Answers what was taken.
+    @discardableResult
+    func add(_ paths: [String], tcs new: [String: String] = [:]) -> [String] {
+        var took: [String] = [], rows = Set<String>()
+        for p in paths where !took.contains(p) {
+            var isDir: ObjCBool = false
+            guard p.hasPrefix("/"), FileManager.default.fileExists(atPath: p, isDirectory: &isDir) else { continue }
+            if isDir.boolValue {
+                if let i = folders.firstIndex(where: { $0.path == p }) { folders[i].only = nil } else { folders.append(Folder(path: p)) }
+                rows.insert(p)
+            } else {
+                guard Model.video.contains((p as NSString).pathExtension.lowercased()) else { continue }
+                let d = (p as NSString).deletingLastPathComponent
+                if let f = folders.first(where: { $0.only == nil && p.hasPrefix($0.path + "/") }) { rows.insert(f.path) }
+                else {
+                    if let i = folders.firstIndex(where: { $0.path == d }) { if folders[i].only?.contains(p) == false { folders[i].only?.append(p) } }
+                    else { folders.append(Folder(path: d, only: [p])) }
+                    rows.insert(d)
+                }
+            }
+            took.append(p)
+        }
+        tcs.merge(new) { $1 }
+        if !took.isEmpty { selected = rows; save(); scan() }
+        return took
     }
     func addPanel() {
         let o = NSOpenPanel()
@@ -272,7 +320,10 @@ final class Model: ObservableObject {
         let now = drive.isEmpty ? target : drive
         if !now.isEmpty { o.directoryURL = URL(fileURLWithPath: now) }
         guard o.runModal() == .OK, let u = o.url else { return }
-        target = u.standardizedFileURL.path
+        setTarget(u.standardizedFileURL.path)
+    }
+    func setTarget(_ p: String) {
+        target = p
         live = live.filter { running[$0.key] != nil }
         note = ""
         scan()
@@ -283,10 +334,12 @@ final class Model: ObservableObject {
         return c.count > 1 && c[0] == "Volumes" ? String(c[1]) : "Mac"
     }
     var picked: [Folder] { folders.filter { selected.contains($0.path) } }
-    func remove() {
-        for f in picked { stop(f) }
-        folders.removeAll { selected.contains($0.path) }
-        selected = []; save()
+    func remove() { remove(picked) }
+    func remove(_ rows: [Folder]) {
+        let p = Set(rows.map(\.path))
+        for f in rows { stop(f) }
+        folders.removeAll { p.contains($0.path) }
+        selected.subtract(p); save()
     }
     func show() { NSWorkspace.shared.activateFileViewerSelecting(picked.map { URL(fileURLWithPath: $0.path) }) }
 
@@ -298,15 +351,21 @@ final class Model: ObservableObject {
         a.informativeText = f.map(\.name).joined(separator: ", ") + "\n\nOnly the proxies are deleted. The original videos stay."
         a.addButton(withTitle: "Cancel"); a.addButton(withTitle: "Delete Proxies")
         guard a.runModal() == .alertSecondButtonReturn else { return }
+        delete(f)
+    }
+    func delete(_ f: [Folder]) {
         f.forEach { armed.remove($0.path) }
-        tell(["--delete"] + f.map(\.path), key: "deleted", word: "deleted")
+        tell(["--delete"] + f.flatMap { $0.only ?? [$0.path] }, key: "deleted", word: "deleted")
     }
     func extractProxies() {
         let o = NSOpenPanel()
         o.canChooseDirectories = true; o.canChooseFiles = false; o.canCreateDirectories = true; o.prompt = "Copy Here"
         guard o.runModal() == .OK, let u = o.url else { return }
+        extract(picked, to: u.path)
+    }
+    func extract(_ f: [Folder], to dest: String) {
         note = "Copying the proxies"
-        tell(["--extract", u.path] + picked.map(\.path), key: "copied", word: "copied")
+        tell(["--extract", dest] + f.flatMap { $0.only ?? [$0.path] }, key: "copied", word: "copied")
     }
     private func tell(_ args: [String], key: String, word: String) {
         var last = ""
@@ -526,14 +585,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         Model.shared.scan()
         timer = Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { _ in Model.shared.scan() }
+        Door.shared.start()
+        installScript()
         Updater.checkAtStart()
+    }
+    func front() { window?.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true) }
+
+    /// Workspace > Scripts > Mantra Proxy in DaVinci Resolve: this app puts its own script there and keeps it the same as its version
+    func installScript() {
+        let fm = FileManager.default, dir = NSHomeDirectory() + "/Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Scripts/Utility"
+        guard fm.fileExists(atPath: dir), let src = Bundle.main.url(forResource: "Mantra Proxy", withExtension: "py"), let d = try? Data(contentsOf: src) else { return }
+        let to = URL(fileURLWithPath: dir + "/Mantra Proxy.py")
+        if (try? Data(contentsOf: to)) != d { try? d.write(to: to, options: .atomic) }
     }
 
     /// the right-click "Create proxy" lands here: the folders join the list, nothing starts by itself
     func application(_ app: NSApplication, open urls: [URL]) {
         Model.shared.add(urls)
-        window?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        front()
     }
     func applicationShouldHandleReopen(_ s: NSApplication, hasVisibleWindows: Bool) -> Bool { window.makeKeyAndOrderFront(nil); return true }
     func windowShouldClose(_ w: NSWindow) -> Bool { NSApp.terminate(nil); return false }
