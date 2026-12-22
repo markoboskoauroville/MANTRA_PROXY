@@ -2,7 +2,7 @@
 import AppKit
 import SwiftUI
 
-let VERSION = 5
+let VERSION = 6
 let APP_NAME = "Mantra Proxy"
 
 struct Clip: Identifiable {
@@ -32,6 +32,8 @@ final class Model: ObservableObject {
     static let shared = Model()
     static let formats = [("h264half", "H.264 8 bit 4:2:0 Half Res 1080p"), ("h264", "H.264 8 bit 4:2:0 1080p"),
                           ("h265", "H.265 10 bit 4:2:0 1080p"), ("prores", "ProRes 422 10 bit 4:2:2 1080p")]
+    static let about = ["h264half": "Smallest files, a quarter of the HD picture, for a slow disk", "h264": "HD, small files, plays easily, the usual choice",
+                        "h265": "HD in 10 bit, small files, better for colours", "prores": "HD in 10 bit, very large files, the best picture"]
     @Published var folders: [Folder]
     @Published var selected = Set<String>()
     @Published var closed = Set<String>()
@@ -380,6 +382,39 @@ final class Model: ObservableObject {
 let BG = Color(red: 40/255, green: 40/255, blue: 46/255), LINE = Color(red: 13/255, green: 13/255, blue: 15/255)
 let HEAD = Color(red: 33/255, green: 33/255, blue: 38/255), TXT = Color(white: 0.62), GREEN = Color(red: 0.2, green: 0.82, blue: 0.48)
 
+/// what the control under the mouse does, shown in the line above the buttons
+final class Hint: ObservableObject { static let shared = Hint(); @Published var text = "" }
+
+struct Hinted: ViewModifier {
+    let text: String
+    @State private var over = false
+    private func off() { if over { over = false; if Hint.shared.text == text { Hint.shared.text = "" } } }
+    func body(content: Content) -> some View {
+        content.contentShape(Rectangle())
+            .onHover { if $0 { over = true; Hint.shared.text = text } else { off() } }
+            .onChange(of: text) { _, t in if over { Hint.shared.text = t } }
+            .onDisappear { off() }
+    }
+}
+extension View { func hint(_ t: String) -> some View { modifier(Hinted(text: t)) } }
+
+struct Foot: View {
+    @ObservedObject var h = Hint.shared
+    let note: String, foot: String
+    var body: some View {
+        HStack {
+            if h.text.isEmpty {
+                Text(note).lineLimit(1).truncationMode(.middle).foregroundColor(.white).help(note)
+                Spacer()
+                Text(foot)
+            } else {
+                Text(h.text).lineLimit(1).truncationMode(.tail).minimumScaleFactor(0.8).foregroundColor(.white)
+                Spacer(minLength: 0)
+            }
+        }.padding(.horizontal, 16).frame(height: 22).background(HEAD)
+    }
+}
+
 struct Pill: ButtonStyle {
     @Environment(\.isEnabled) var on
     func makeBody(configuration: Configuration) -> some View {
@@ -396,7 +431,7 @@ struct PlayStop: View {
         Button(action: act) {
             Image(systemName: on ? "stop.fill" : "play.fill").font(.system(size: 11)).foregroundColor(on ? GREEN : .white)
                 .frame(width: 34, height: 22).contentShape(Rectangle())
-        }.buttonStyle(.plain).help(help)
+        }.buttonStyle(.plain).hint(help)
     }
 }
 
@@ -443,7 +478,8 @@ struct ContentView: View {
                 }.monospacedDigit()
             }
             Button(m.anyActive ? "Stop" : "Start") { m.toggle() }.buttonStyle(Pill()).frame(width: 110)
-                .disabled(m.folders.isEmpty).help("Every folder in the list (space bar)")
+                .disabled(m.folders.isEmpty)
+                .hint(m.anyActive ? "Stops every folder in the list (space bar)" : "Creates the proxies of every folder in the list (space bar)")
         }
         .font(.system(size: 12)).foregroundColor(TXT).padding(16)
     }
@@ -462,7 +498,7 @@ struct ContentView: View {
                             }.frame(width: 14, height: 14)
                             Text(f.1)
                         }.contentShape(Rectangle())
-                    }.buttonStyle(.plain)
+                    }.buttonStyle(.plain).hint(Model.about[f.0] ?? "")
                 }
             }
             Spacer()
@@ -471,7 +507,7 @@ struct ContentView: View {
             Text("Save proxies in").frame(width: 180, alignment: .trailing)
             Text(m.targetShown).lineLimit(1).truncationMode(.middle).foregroundColor(.white).help(m.targetShown)
             Spacer()
-            Button("Choose") { m.chooseTarget() }.buttonStyle(Pill()).frame(width: 90).help("The folder the proxies are saved in")
+            Button("Choose") { m.chooseTarget() }.buttonStyle(Pill()).frame(width: 90).hint("Chooses the folder the proxies are saved in")
         }.padding(.trailing, 16)
         }
         .font(.system(size: 12)).foregroundColor(TXT).padding(.vertical, 14)
@@ -498,11 +534,7 @@ struct ContentView: View {
                 }
             }.frame(maxHeight: .infinity)
             Rectangle().fill(LINE).frame(height: 1)
-            HStack {
-                Text(m.note).lineLimit(1).truncationMode(.middle).foregroundColor(.white).help(m.note)
-                Spacer()
-                Text(foot)
-            }.padding(.horizontal, 16).frame(height: 22).background(HEAD)
+            Foot(note: m.note, foot: foot)
         }.font(.system(size: 12)).foregroundColor(TXT)
     }
     var foot: String {
@@ -518,7 +550,7 @@ struct ContentView: View {
                 Button { if m.closed.remove(f.path) == nil { m.closed.insert(f.path) } } label: {
                     Image(systemName: m.closed.contains(f.path) ? "chevron.right" : "chevron.down").font(.system(size: 9, weight: .bold))
                         .frame(width: 12, height: 22).contentShape(Rectangle())
-                }.buttonStyle(.plain)
+                }.buttonStyle(.plain).hint(m.closed.contains(f.path) ? "Shows the clips of this folder" : "Hides the clips of this folder")
                 Image(systemName: "externaldrive.fill").font(.system(size: 11))
                 Text(f.volume).lineLimit(1)
             }.frame(width: 150, alignment: .leading)
@@ -539,7 +571,7 @@ struct ContentView: View {
         return HStack(spacing: 0) {
             Text("").frame(width: 150)
             Text(c.name).lineLimit(1).truncationMode(.middle).padding(.leading, 14).frame(maxWidth: .infinity, alignment: .leading)
-            Text(m.status(c)).monospacedDigit().foregroundColor(c.busy ? GREEN : TXT).frame(width: 140).help(c.why)
+            Text(m.status(c)).monospacedDigit().foregroundColor(c.busy ? GREEN : TXT).frame(width: 140).hint(c.why)
             Group {
                 if c.state == "ready" { Image(systemName: "checkmark").font(.system(size: 10)).foregroundColor(GREEN) }
                 else if c.state == "copying" || (c.batch && !c.busy) { Text("") }
@@ -550,12 +582,14 @@ struct ContentView: View {
 
     var buttons: some View {
         HStack(spacing: 10) {
-            Button("Add") { m.addPanel() }.frame(width: 90)
-            Button("Remove") { m.remove() }.frame(width: 90).disabled(m.selected.isEmpty)
-            Button("Show") { m.show() }.frame(width: 90).disabled(m.selected.isEmpty)
+            Button("Add") { m.addPanel() }.frame(width: 90).hint("Adds folders or single videos to the list")
+            Button("Remove") { m.remove() }.frame(width: 90).disabled(m.selected.isEmpty).hint("Takes the selected folders off the list, videos and proxies stay on the disk")
+            Button("Show") { m.show() }.frame(width: 90).disabled(m.selected.isEmpty).hint("Shows the selected folders with the original videos in Finder")
             Spacer()
             Button("Delete Proxies") { m.deleteProxies() }.frame(width: 112).disabled(m.selected.isEmpty || m.anyActive)
+                .hint("Deletes the proxies of the selected folders, the original videos stay")
             Button("Extract Proxies") { m.extractProxies() }.frame(width: 112).disabled(m.selected.isEmpty || m.anyActive)
+                .hint("Copies the proxies of the selected folders to a place you choose")
         }.buttonStyle(Pill())
     }
 }
