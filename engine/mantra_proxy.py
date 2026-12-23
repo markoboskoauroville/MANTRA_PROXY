@@ -58,7 +58,7 @@ def resolve(code):
         go = lambda: subprocess.run([RR, "--who", "mantra-proxy", "--wait", "60", "-c", code], capture_output=True, text=True, timeout=180)
         p = go()
         if p.returncode == 4 and subprocess.run(["pgrep", "-x", "Resolve"], capture_output=True).returncode == 0:      # Resolve is open, its router is not
-            subprocess.run(["open", "-g", "-a", "DaVinci Resolve Assistant (Mantra)"], capture_output=True)
+            subprocess.run(["open", "-g", "/Applications/DaVinci Resolve Assistant (Mantra).app"], capture_output=True)
             for _ in range(10):
                 time.sleep(2); p = go()
                 if p.returncode != 4: break
